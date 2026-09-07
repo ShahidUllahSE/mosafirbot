@@ -2,7 +2,6 @@
 node_modules/
 
 # Secrets and local config
-.env
 service-account.json
 
 # WhatsApp session and runtime data (required locally, never commit)
@@ -21,3 +20,4 @@ logs/
 .DS_Store
 Thumbs.db
 *.log
+config.bat

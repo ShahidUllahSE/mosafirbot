@@ -29,6 +29,171 @@ let isStarting = false;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 
+/** Tracks recent user/staff actions so disconnects can be explained to managers. */
+const sessionActivity = {
+  connectedAt: null,
+  disconnectCount: 0,
+  lastInbound: null,
+  lastOutbound: null,
+  recentActions: [], // last ~20 actions
+};
+
+function pushActivity(entry) {
+  const row = {
+    at: new Date().toISOString(),
+    ...entry,
+  };
+  sessionActivity.recentActions.push(row);
+  if (sessionActivity.recentActions.length > 20) {
+    sessionActivity.recentActions.shift();
+  }
+  log.activity(row);
+  return row;
+}
+
+function noteInbound(from, type, extra = {}) {
+  const row = pushActivity({
+    side: 'user_inbound',
+    from: from || null,
+    type: type || 'unknown',
+    ...extra,
+  });
+  sessionActivity.lastInbound = row;
+}
+
+function noteOutbound(to, type, extra = {}) {
+  const row = pushActivity({
+    side: 'staff_outbound',
+    to: to || null,
+    type: type || 'unknown',
+    ...extra,
+  });
+  sessionActivity.lastOutbound = row;
+}
+
+function secondsSince(iso) {
+  if (!iso) return null;
+  return Math.round((Date.now() - new Date(iso).getTime()) / 1000);
+}
+
+function classifyDisconnect(statusCode, DisconnectReason) {
+  if (statusCode === DisconnectReason.loggedOut) {
+    return {
+      verdict: 'REAL_LOGOUT',
+      needsNewQr: true,
+      likelyCause:
+        'WhatsApp revoked this linked device (user unlinked device, "log out of all computers", or WhatsApp forced logout).',
+      userMistakeHint:
+        'Check if someone removed Linked Devices on the phone, or used "Log out of all computers". Normal chatting does NOT cause this.',
+      managerNote:
+        'This is a real session logout (401). Not caused by normal customer messages.',
+    };
+  }
+  if (statusCode === DisconnectReason.forbidden) {
+    return {
+      verdict: 'BLOCKED_UNOFFICIAL_OR_FORBIDDEN',
+      needsNewQr: false,
+      likelyCause:
+        'WhatsApp rejected this connection (403). Common with unofficial linked-device bots / datacenter IP / reconnect spam.',
+      userMistakeHint:
+        'Not a normal user chat action. Usually WhatsApp blocking the bot connection itself.',
+      managerNote:
+        'WhatsApp treated connection as forbidden/unofficial. Customer text/media is unlikely the trigger.',
+    };
+  }
+  if (statusCode === DisconnectReason.badSession) {
+    return {
+      verdict: 'BAD_SESSION',
+      needsNewQr: true,
+      likelyCause: 'Saved session files are corrupt or invalid.',
+      userMistakeHint: 'Not a user chat action. Need fresh QR.',
+      managerNote: 'Session file problem (500). Re-scan QR required.',
+    };
+  }
+  if (statusCode === DisconnectReason.connectionReplaced) {
+    return {
+      verdict: 'CONNECTION_REPLACED',
+      needsNewQr: false,
+      likelyCause:
+        'Another connection used the same WhatsApp session (second bot process, another QR scan, or WhatsApp Web opened).',
+      userMistakeHint:
+        'Possible ops mistake: two bot instances, or someone opened WhatsApp Web with same account.',
+      managerNote:
+        'Session taken over by another client (440). Check only one pm2 process / no extra WhatsApp Web.',
+    };
+  }
+  if (
+    statusCode === DisconnectReason.connectionClosed ||
+    statusCode === DisconnectReason.connectionLost ||
+    statusCode === DisconnectReason.timedOut ||
+    statusCode === 428
+  ) {
+    return {
+      verdict: 'TEMPORARY_DISCONNECT',
+      needsNewQr: false,
+      likelyCause:
+        'Socket closed by network or WhatsApp servers (428/408). Session usually still valid; bot should reconnect.',
+      userMistakeHint:
+        'Not a logout. Normal customer messages do not explain this by themselves.',
+      managerNote:
+        'Temporary connection drop — NOT logout. If attempts keep rising with no reconnect success, session is stuck and needs fresh QR.',
+    };
+  }
+  if (statusCode === DisconnectReason.restartRequired) {
+    return {
+      verdict: 'RESTART_REQUIRED',
+      needsNewQr: false,
+      likelyCause: 'WhatsApp asked the client to restart the socket (515).',
+      userMistakeHint: 'Not a user chat action.',
+      managerNote: 'Expected reconnect after WhatsApp restart signal.',
+    };
+  }
+  return {
+    verdict: 'UNKNOWN_DISCONNECT',
+    needsNewQr: false,
+    likelyCause: 'Unrecognized disconnect code from WhatsApp/Baileys.',
+    userMistakeHint: 'Correlate with last activity below; usually not a specific customer message.',
+    managerNote: 'Unknown disconnect — review last activity and status code.',
+  };
+}
+
+function logDisconnectForensics(statusCode, errMsg, DisconnectReason) {
+  const classified = classifyDisconnect(statusCode, DisconnectReason);
+  const connectedForSec = secondsSince(sessionActivity.connectedAt);
+  const idleSinceInboundSec = secondsSince(sessionActivity.lastInbound?.at);
+  const idleSinceOutboundSec = secondsSince(sessionActivity.lastOutbound?.at);
+
+  const report = {
+    event: 'whatsapp_disconnect',
+    at: new Date().toISOString(),
+    statusCode,
+    errorMessage: errMsg,
+    verdict: classified.verdict,
+    needsNewQr: classified.needsNewQr,
+    likelyCause: classified.likelyCause,
+    userMistakeHint: classified.userMistakeHint,
+    managerNote: classified.managerNote,
+    reconnectAttempt,
+    connectedAt: sessionActivity.connectedAt,
+    connectedForSeconds: connectedForSec,
+    disconnectCount: sessionActivity.disconnectCount,
+    lastUserInbound: sessionActivity.lastInbound,
+    lastStaffOutbound: sessionActivity.lastOutbound,
+    secondsSinceLastUserMessage: idleSinceInboundSec,
+    secondsSinceLastStaffReply: idleSinceOutboundSec,
+    recentActions: sessionActivity.recentActions.slice(-10),
+    conclusion:
+      idleSinceInboundSec == null && idleSinceOutboundSec == null
+        ? 'No user/staff WhatsApp activity recorded before this disconnect — unlikely caused by end-user messaging.'
+        : idleSinceInboundSec != null && idleSinceInboundSec > 300 && (idleSinceOutboundSec == null || idleSinceOutboundSec > 300)
+          ? 'No recent user/staff activity in the last 5+ minutes — disconnect looks server/network related, not a specific user action.'
+          : 'There was recent activity before disconnect — activity is logged for correlation, but normal chat usually does not trigger unofficial detection by itself.',
+  };
+
+  log.session(report);
+  return report;
+}
+
 // phone (digits) <-> WhatsApp jid (@lid or @s.whatsapp.net)
 const phoneToJidMap = new Map();
 const jidToPhoneMap = new Map();
@@ -296,6 +461,10 @@ async function processIncomingMessage(msg, jid) {
 
   if (detected.webhookType === 'text') {
     await forwardToTeammate({ ...basePayload, text: detected.text });
+    noteInbound(basePayload.from, 'text', {
+      profileName: basePayload.profileName,
+      preview: String(detected.text || '').slice(0, 80),
+    });
     log.success('✅ Text forwarded from', basePayload.from);
     return;
   }
@@ -314,6 +483,11 @@ async function processIncomingMessage(msg, jid) {
   if (detected.duration != null) payload.duration = detected.duration;
 
   await forwardToTeammate(payload);
+  noteInbound(basePayload.from, detected.webhookType, {
+    profileName: basePayload.profileName,
+    mimeType: detected.mimeType || null,
+    captionPreview: String(detected.caption || '').slice(0, 80),
+  });
   log.success('✅', detected.webhookType, 'forwarded from', basePayload.from);
 }
 
@@ -434,6 +608,7 @@ async function startBot() {
         const errMsg = err?.message || String(err || 'unknown');
 
         isConnected = false;
+        sessionActivity.disconnectCount += 1;
 
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         const badSession = statusCode === DisconnectReason.badSession;
@@ -441,7 +616,16 @@ async function startBot() {
         // Always tear down this socket before any reconnect
         endSocket();
 
-        log.failed('🔌 Disconnected:', statusCode, errMsg);
+        const report = logDisconnectForensics(statusCode, errMsg, DisconnectReason);
+        log.failed(
+          '🔌 Disconnected:',
+          statusCode,
+          errMsg,
+          '| verdict=',
+          report.verdict,
+          '|',
+          report.managerNote
+        );
 
         if (loggedOut) {
           // Only real WhatsApp logout / unlink — need new QR
@@ -469,6 +653,14 @@ async function startBot() {
         isConnected = true;
         currentQr = '';
         reconnectAttempt = 0;
+        sessionActivity.connectedAt = new Date().toISOString();
+        log.session({
+          event: 'whatsapp_connected',
+          at: sessionActivity.connectedAt,
+          verdict: 'CONNECTED',
+          managerNote: 'Session opened successfully. Auth kept for future reconnects.',
+          disconnectCount: sessionActivity.disconnectCount,
+        });
         log.success('✅ Mosafir WhatsApp connected and ready.');
       }
     });
@@ -513,6 +705,11 @@ app.get('/status', (req, res) => {
     ok: true,
     service: 'Mosafir WhatsApp Relay',
     connected: isConnected,
+    reconnectAttempt,
+    connectedAt: sessionActivity.connectedAt,
+    disconnectCount: sessionActivity.disconnectCount,
+    lastUserInbound: sessionActivity.lastInbound,
+    lastStaffOutbound: sessionActivity.lastOutbound,
     webhookConfigured: !!process.env.TEAMMATE_WEBHOOK_URL,
     cloudinaryConfigured: !!(process.env.CLOUDINARY_URL || process.env.CLOUDINARY_CLOUD_NAME),
   });
@@ -536,6 +733,9 @@ app.post('/whatsapp/text/reply', async (req, res) => {
 
   try {
     await sock.sendMessage(jid, { text: String(text).trim() });
+    noteOutbound(jidToPhone(jid), 'text_reply', {
+      preview: String(text).trim().slice(0, 80),
+    });
     log.success('📤 Text reply sent to', jidToPhone(jid));
     res.json({ ok: true, to: jidToPhone(jid) });
   } catch (err) {
@@ -564,6 +764,10 @@ app.post('/whatsapp/image/reply', async (req, res) => {
   try {
     const buffer = await fetchMediaBuffer(mediaUrl);
     await sock.sendMessage(jid, { image: buffer, caption: caption || '' });
+    noteOutbound(jidToPhone(jid), 'image_reply', {
+      mediaUrl,
+      captionPreview: String(caption || '').slice(0, 80),
+    });
     log.success('📤 Image reply sent to', jidToPhone(jid));
     res.json({ ok: true, to: jidToPhone(jid) });
   } catch (err) {
@@ -600,6 +804,7 @@ app.post('/whatsapp/voice/reply', async (req, res) => {
       mimetype: voiceMimetype,
       ptt: true,
     });
+    noteOutbound(jidToPhone(jid), 'voice_reply', { mediaUrl, mimetype: voiceMimetype });
     log.success('📤 Voice reply sent to', jidToPhone(jid));
     res.json({ ok: true, to: jidToPhone(jid) });
   } catch (err) {
@@ -635,6 +840,10 @@ app.post('/whatsapp/document/reply', async (req, res) => {
       fileName: fileName || 'document.pdf',
       caption: caption || '',
     });
+    noteOutbound(jidToPhone(jid), 'document_reply', {
+      mediaUrl,
+      fileName: fileName || 'document.pdf',
+    });
     log.success('📤 Document reply sent to', jidToPhone(jid));
     res.json({ ok: true, to: jidToPhone(jid) });
   } catch (err) {
@@ -667,6 +876,10 @@ app.post('/whatsapp/video/reply', async (req, res) => {
       video: buffer,
       mimetype: mimetype || 'video/mp4',
       caption: caption || '',
+    });
+    noteOutbound(jidToPhone(jid), 'video_reply', {
+      mediaUrl,
+      captionPreview: String(caption || '').slice(0, 80),
     });
     log.success('📤 Video reply sent to', jidToPhone(jid));
     res.json({ ok: true, to: jidToPhone(jid) });
